@@ -11,9 +11,9 @@ import java.net.Socket
 
 /** Keeps local transfers on Wi-Fi or Ethernet instead of a VPN or mobile-data default route. */
 object LanNetwork {
-    fun bind(socket: DatagramSocket, context: Context): Network? = bind(context, null) { network, target ->
+    fun bind(socket: DatagramSocket, context: Context, target: InetAddress? = null): Network? = bind(context, target) { network, address ->
         network.bindSocket(socket)
-        Logcat.d("network", "bound UDP socket to LAN network=$network; target=${target?.hostAddress ?: "none"}")
+        Logcat.d("network", "bound UDP socket to LAN network=$network; target=${address?.hostAddress ?: "none"}")
     }
 
     fun bind(socket: Socket, context: Context, target: InetAddress?): Network? = bind(context, target) { network, address ->

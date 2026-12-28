@@ -59,11 +59,15 @@ class LanShareService(private val context: Context, private val listener: Listen
     private var diagnostics: NetworkDiagnostics? = null
     private val knownHosts = context.getSharedPreferences("settings", Context.MODE_PRIVATE).getStringSet("known_hosts", emptySet())!!.toMutableSet()
     @Volatile private var discoverySocket: DatagramSocket? = null
+    @Volatile private var discoveryGeneration = 0
     @Volatile private var transferServer: ServerSocket? = null
     private val networkSearchWorker = Executors.newSingleThreadScheduledExecutor()
     private var networkSearchTask: java.util.concurrent.ScheduledFuture<*>? = null
     @Volatile private var networkSearchGeneration = 0
     @Volatile private var configuredNetworks: List<DiscoveryNetworks.Subnet> = emptyList()
+    private val lanNetworks = java.util.Collections.synchronizedSet(mutableSetOf<android.net.Network>())
+    private var connectivityManager: android.net.ConnectivityManager? = null
+    private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
 
     @Synchronized fun start() {
         if (running) return
@@ -73,6 +77,7 @@ class LanShareService(private val context: Context, private val listener: Listen
             val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager
             multicastLock = wifi.createMulticastLock("LanShare").apply { setReferenceCounted(true); acquire() }
         } catch (e: Exception) { Logcat.e("multicast lock", e) }
+        registerNetworkCallback()
         executor.execute { discoveryLoop() }
         executor.execute { serverLoop() }
         executor.execute { announceLoop() }
@@ -86,9 +91,53 @@ class LanShareService(private val context: Context, private val listener: Listen
         diagnostics?.snapshot("refresh discovery")
         probeKnownHosts()
         if (running) {
+            restartDiscoveryListener()
             executor.execute { announceOnce() }
             updateDiscoveryNetworks()
         }
+    }
+
+    private fun registerNetworkCallback() {
+        try {
+            val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            val callback = object : android.net.ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: android.net.Network) {
+                    val capabilities = try { manager.getNetworkCapabilities(network) } catch (_: Exception) { null }
+                    val lan = capabilities?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true ||
+                        capabilities?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) == true
+                    if (!lan) return
+                    lanNetworks.add(network)
+                    onLanNetworkChanged(network)
+                }
+                override fun onLost(network: android.net.Network) {
+                    if (!lanNetworks.remove(network)) return
+                    onLanNetworkChanged(network)
+                }
+            }
+            manager.registerNetworkCallback(android.net.NetworkRequest.Builder().build(), callback)
+            connectivityManager = manager
+            networkCallback = callback
+        } catch (error: Exception) {
+            Logcat.d("discovery", "could not register network callback: ${error.message}")
+        }
+    }
+
+    private fun onLanNetworkChanged(network: android.net.Network) {
+        if (!running) return
+        Logcat.d("discovery", "LAN network changed $network; rebinding UDP listener")
+        restartDiscoveryListener()
+        updateDiscoveryNetworks()
+    }
+
+    private fun restartDiscoveryListener() {
+        if (!running) return
+        discoveryGeneration++
+        val previous = synchronized(this) {
+            val current = discoverySocket
+            discoverySocket = null
+            current
+        }
+        try { previous?.close() } catch (_: Exception) {}
     }
 
     @Synchronized fun updateDiscoveryNetworks() {
@@ -133,6 +182,10 @@ class LanShareService(private val context: Context, private val listener: Listen
         networkSearchWorker.shutdownNow()
         diagnostics?.stop()
         diagnostics = null
+        try { networkCallback?.let { connectivityManager?.unregisterNetworkCallback(it) } } catch (_: Exception) {}
+        networkCallback = null
+        connectivityManager = null
+        lanNetworks.clear()
         discoverySocket?.close()
         transferServer?.close()
         multicastLock?.release()
@@ -194,6 +247,13 @@ class LanShareService(private val context: Context, private val listener: Listen
 
     private fun bindLanSocket(socket: DatagramSocket) {
         LanNetwork.bind(socket, context)
+    }
+
+    private fun sendDiscoveryReply(data: ByteArray, target: InetAddress, port: Int) {
+        DatagramSocket().use { socket ->
+            LanNetwork.bind(socket, context, target)
+            socket.send(DatagramPacket(data, data.size, target, port))
+        }
     }
 
     private fun isTransientNetworkError(error: Throwable): Boolean {
@@ -287,10 +347,13 @@ class LanShareService(private val context: Context, private val listener: Listen
     }
 
     private fun discoveryLoop() {
+      var generation = discoveryGeneration
       while (running) {
+        generation = discoveryGeneration
         try {
             val boundSocket = synchronized(this) {
                 if (!running) return
+                generation = discoveryGeneration
                 DatagramSocket(DISCOVERY_PORT).also {
                     bindLanSocket(it)
                     discoverySocket = it
@@ -309,8 +372,13 @@ class LanShareService(private val context: Context, private val listener: Listen
                             val port = parts[4].toIntOrNull()?.takeIf { it in 1..65535 } ?: continue
                             if (parts[1] == "QUERY") {
                                 val reply = "$MAGIC|HELLO|$id|${name.replace('|', '_')}|$TRANSFER_PORT".toByteArray(StandardCharsets.UTF_8)
-                                socket.send(DatagramPacket(reply, reply.size, packet.address, packet.port))
-                                Logcat.d("discovery reply", "unicast to ${packet.address.hostAddress}:${packet.port}")
+                                try {
+                                    sendDiscoveryReply(reply, packet.address, packet.port)
+                                    Logcat.d("discovery reply", "unicast to ${packet.address.hostAddress}:${packet.port}")
+                                } catch (e: Exception) {
+                                    if (isTransientNetworkError(e)) Logcat.d("discovery reply", "LAN network temporarily unavailable: ${e.message}")
+                                    else Logcat.e("discovery reply", e)
+                                }
                             }
                             val found = Device(parts[2], parts[3], packet.address, port)
                             lastSeen[found.id] = System.currentTimeMillis()
@@ -342,7 +410,7 @@ class LanShareService(private val context: Context, private val listener: Listen
                 }
             }
         } catch (e: Exception) {
-            if (running) {
+            if (running && generation == discoveryGeneration) {
                 if (isTransientNetworkError(e)) Logcat.d("discovery", "LAN network temporarily unavailable; restarting UDP listener: ${e.message}")
                 else Logcat.e("discovery", e)
                 if (!isTransientNetworkError(e) && (e !is BindException || !e.message.orEmpty().contains("EADDRINUSE"))) {
@@ -350,7 +418,7 @@ class LanShareService(private val context: Context, private val listener: Listen
                 }
             }
         }
-        if (running) try { Thread.sleep(2000) } catch (_: InterruptedException) { return }
+        if (running && generation == discoveryGeneration) try { Thread.sleep(2000) } catch (_: InterruptedException) { return }
       }
     }
 
